@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Stake Replay Recorder
 // @namespace    https://github.com/ZerocuCodes
-// @version      0.3.3
+// @version      0.3.5
 // @description  Render third-party slot replays from the Stake bet modal to mp4 in the background (desktop + mobile)
 // @author       Zerocu
 // @match        https://stake.us/*
 // @match        https://stake.com/*
+// @match        https://stake.jp/*
 // @match        https://*.engine.io/*
 // @match        https://*.stake-engine.com/*
 // @run-at       document-start
@@ -220,7 +221,8 @@ function replaySide() {
   const labelOf = el => {
     let text = el.innerText;
     if (!text) text = el.getAttribute('aria-label') || '';
-    return text.trim().replace(/\s+/g, ' ').toLowerCase();
+    // parowdee: "▶ START REPLAY"
+    return text.replace(/[^\p{L}\p{N} ]/gu, ' ').trim().replace(/\s+/g, ' ').toLowerCase();
   };
   // own opacity only, the card's fade-in stalls in a hidden frame
   const isShown = el => {
@@ -471,7 +473,7 @@ function replaySide() {
     // ---- audio: log nodes/edges/params/starts, rebuild offline. regent: source -> gain/analyser -> compressor
     const audioLog = { entries: new Map(), edges: [], paramOps: new WeakMap(), armed: false, baseline: new Set(), sounds: 0, lastSound: 0 };
     // sugar nana adds a BiquadFilterNode
-    const NODE_TYPES = new Set(['AudioBufferSourceNode', 'GainNode', 'AnalyserNode', 'DynamicsCompressorNode', 'BiquadFilterNode', 'AudioDestinationNode']);
+    const NODE_TYPES = new Set(['AudioBufferSourceNode', 'GainNode', 'AnalyserNode', 'DynamicsCompressorNode', 'BiquadFilterNode', 'MediaElementAudioSourceNode', 'AudioDestinationNode']);
 
     const NativeAudioContext = window.AudioContext;
     const bornAt = new WeakMap();
@@ -510,7 +512,7 @@ function replaySide() {
       audioLog.entries.set(node, entry);
       return entry;
     };
-    for (const method of ['createBufferSource', 'createGain', 'createAnalyser', 'createDynamicsCompressor', 'createBiquadFilter']) {
+    for (const method of ['createBufferSource', 'createGain', 'createAnalyser', 'createDynamicsCompressor', 'createBiquadFilter', 'createMediaElementSource']) {
       const nativeCreate = BaseAudioContext.prototype[method];
       BaseAudioContext.prototype[method] = function () {
         const res = nativeCreate.apply(this, arguments);
@@ -629,9 +631,37 @@ function replaySide() {
     const media = HTMLMediaElement.prototype;
     const nativePause = media.pause;
     const nativePaused = Object.getOwnPropertyDescriptor(media, 'paused').get;
+    // parowdee plays its music through <audio> (+ createMediaElementSource). logged here, decoded into the offline mix
+    const audioElements = new Map();
+    const openPlay = el => {
+      const plays = audioElements.get(el);
+      if (!plays) return null;
+      const last = plays[plays.length - 1];
+      if (last.stopAt != null) return null;
+      return last;
+    };
+    const stopAudioElement = (el, event) => {
+      const play = openPlay(el);
+      if (!play) return;
+      play.stopAt = now();
+      unschedule(play.endTimer);
+      el.dispatchEvent(new Event(event));
+    };
+    const playAudioElement = el => {
+      if (openPlay(el)) return;
+      if (!audioElements.has(el)) audioElements.set(el, []);
+      let volume = el.volume;
+      if (el.muted) volume = 0;
+      const play = { at: now(), offset: el.currentTime || 0, src: el.currentSrc || el.src, loop: el.loop, volume, stopAt: null, endTimer: 0 };
+      audioElements.get(el).push(play);
+      el.dispatchEvent(new Event('play'));
+      el.dispatchEvent(new Event('playing'));
+      if (el.loop) return;
+      if (el.duration > 0) play.endTimer = schedule(() => stopAudioElement(el, 'ended'), (el.duration - play.offset) * 1000, [], 0);
+    };
     media.play = function () {
-      if (!(this instanceof HTMLVideoElement)) {
-        warnOnce('audio-el', '<audio> element skipped, no sound from it in bg');
+      if (this instanceof HTMLAudioElement) {
+        playAudioElement(this);
         return Promise.resolve();
       }
       const rate = this.playbackRate || 1;
@@ -641,6 +671,10 @@ function replaySide() {
       return Promise.resolve();
     };
     media.pause = function () {
+      if (this instanceof HTMLAudioElement) {
+        stopAudioElement(this, 'pause');
+        return;
+      }
       const video = videos.get(this);
       if (video?.playing) {
         video.playing = false;
@@ -652,6 +686,7 @@ function replaySide() {
       configurable: true,
       get() {
         if (videos.get(this)?.playing) return false;
+        if (openPlay(this)) return false;
         return nativePaused.call(this);
       },
     });
@@ -688,7 +723,7 @@ function replaySide() {
     };
 
     return {
-      now, schedule, unschedule, toVirtual, syncVideos, audioLog, videos, blocked,
+      now, schedule, unschedule, toVirtual, syncVideos, audioLog, videos, audioElements, blocked,
       get vNow() { return vNow },
       lock() {
         if (locked) return;
@@ -823,6 +858,46 @@ function replaySide() {
       else node.start(at, offset);
       if (stopAt != null) node.stop(stopAt);
       startCount++;
+    }
+    // <audio> plays: decode the file, feed its MediaElementSource if it had one, else straight out
+    const elementInputs = new Map();
+    for (const entry of used) {
+      if (entry.type === 'MediaElementAudioSourceNode') elementInputs.set(entry.node.mediaElement, rebuilt.get(entry));
+    }
+    const decoded = new Map();
+    for (const [el, plays] of clock.audioElements) {
+      for (const play of plays) {
+        let stopAt = null;
+        if (play.stopAt != null) stopAt = secsAt(play.stopAt);
+        if (stopAt != null && stopAt <= 0) continue;
+        if (!decoded.has(play.src)) {
+          // blob srcs can be revoked by now
+          try {
+            const data = await (await fetch(play.src)).arrayBuffer();
+            decoded.set(play.src, await offline.decodeAudioData(data));
+          } catch (err) {
+            warn('<audio> decode failed', play.src.slice(0, 80), err.message);
+            decoded.set(play.src, null);
+          }
+        }
+        const buffer = decoded.get(play.src);
+        if (!buffer) continue;
+        let at = secsAt(play.at);
+        let offset = play.offset;
+        if (at < 0) {
+          offset -= at;
+          at = 0;
+        }
+        if (play.loop) offset %= buffer.duration;
+        else if (offset >= buffer.duration) continue;
+        const node = new AudioBufferSourceNode(offline, { buffer, loop: play.loop });
+        const gain = new GainNode(offline, { gain: play.volume });
+        node.connect(gain);
+        gain.connect(elementInputs.get(el) || offline.destination);
+        node.start(at, offset);
+        if (stopAt != null) node.stop(stopAt);
+        startCount++;
+      }
     }
     const totalSecs = length / sampleRate;
     log('audio rebuild', { nodes: used.size, edges: audioLog.edges.length, starts: startCount, ops: opCount, secs: +totalSecs.toFixed(2) });
@@ -1132,10 +1207,11 @@ function replaySide() {
       await sleep(100);
     }
     if (!isTerminal) {
-      // titan: CLICK TO CONTINUE splash hides the card, tell is .splash-opt-out
+      // titan + parowdee: canvas "CLICK TO CONTINUE" splash in front of the card, tap it before recording
       let seen = null;
       let seenAt = 0;
-      let splashTapAt = 0;
+      let splashTaps = 0;
+      let splashTapAt = clean.now();
       for (let i = 0; i < 150; i++) {
         const button = findReplayButton();
         if (button !== seen) {
@@ -1143,12 +1219,13 @@ function replaySide() {
           seenAt = clean.now();
         }
         if (button && clean.now() - seenAt > 500) break;
-        const splash = document.querySelector('.splash-opt-out');
-        let splashUp = false;
-        if (!button && splash) splashUp = isShown(splash);
-        if (splashUp && clean.now() - splashTapAt > 1500) {
-          log('splash up, tapping through it');
+        let tapSplash = !button;
+        if (splashTaps >= 4) tapSplash = false;
+        if (clean.now() - splashTapAt < 2500) tapSplash = false;
+        if (tapSplash) {
+          splashTaps++;
           splashTapAt = clean.now();
+          log('no replay card yet, tapping the splash', splashTaps);
           tapCanvas();
         }
         beat('load', 0, 'waiting for START REPLAY');
@@ -1386,7 +1463,8 @@ function replaySide() {
       download(new Blob([out], { type: 'video/mp4' }), name);
       return;
     }
-    post('zrec:done', { name, buf: out, secs: framesOut / fps, vcodec: videoConfig.codec, acodec: audioConfig ? audioConfig.codec : null, how, why: state.why, blocked: [...clock.blocked] }, [out]);
+    // blob goes across as a handle. edge threw "ArrayBuffer size exceeds the supported range" posting the full regent mp4 as a buffer
+    post('zrec:done', { name, file: new Blob([out], { type: 'video/mp4' }), secs: framesOut / fps, vcodec: videoConfig.codec, acodec: audioConfig ? audioConfig.codec : null, how, why: state.why, blocked: [...clock.blocked] });
   }
 
 
@@ -1887,7 +1965,7 @@ function stakeSide() {
   };
 
   const onDone = (job, msg) => {
-    job.blob = new Blob([msg.buf], { type: 'video/mp4' });
+    job.blob = msg.file;
     Object.assign(job, { name: msg.name, secs: msg.secs, how: msg.how, why: msg.why });
     log('job done', msg.name, msg.vcodec, msg.acodec, (job.blob.size / 1048576).toFixed(1) + 'MB');
     if (msg.blocked?.length) warn('another userscript tried to take over the render frame clock (blocked):', msg.blocked.join(', '));
